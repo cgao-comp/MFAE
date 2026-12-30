@@ -13,42 +13,39 @@ Mamba = Mamba(
                     expand=2,    
                 )
 
-def forward_diffusion(x, timesteps):
-
-    noise_std = 1.0 / (timesteps ** 0.5)  
-    noise = torch.normal(mean=0, std=noise_std, size=x.size(), device=x.device)
-    return x + noise
 
 class DiffusionModel(nn.Module):
-    def __init__(self, feature_dim, timesteps, clip_target, hubert_target):
-        super(DiffusionModel, self).__init__()
+    def __init__(self, feature_dim, timesteps):
+        super().__init__()
         self.timesteps = timesteps
-        self.feature_dim = feature_dim
-        self.clip_target = clip_target 
-        self.hubert_target = hubert_target  
-
-        # 去噪网络
+        # Keep the original terminal noise std (0.1 at 100 steps).
+        self.noise_std = 1.0 / timesteps ** 0.5
+        self.alpha = (1.0 - self.noise_std ** 2) ** (1.0 / timesteps)
         self.denoise_net = nn.Sequential(
-            nn.Linear(feature_dim, 512),
+            nn.Linear(2 * feature_dim + 1, 512),
             nn.ReLU(),
-            nn.Linear(512, feature_dim)
+            nn.Linear(512, feature_dim),
         )
 
-    def reverse_diffusion(self, noisy_fused_feature, text_feature, vision_feature, audio_feature):
-        x = noisy_fused_feature
+    def forward_diffusion(self, x0):
+        # Sample x_T directly from q(x_T | x_0) for constant alpha.
+        signal = self.alpha ** (self.timesteps / 2)
+        return signal * x0 + self.noise_std * torch.randn_like(x0)
+
+    def reverse_diffusion(self, x, text, vision, audio, clip_target, hubert_target):
         for t in range(self.timesteps, 0, -1):
-            similarity_clip = F.cosine_similarity(vision_feature, self.clip_target, dim=-1)
-            similarity_audio = F.cosine_similarity(audio_feature, self.hubert_target, dim=-1)
+            sim_v = F.cosine_similarity(vision, clip_target, dim=-1).unsqueeze(-1)
+            sim_a = F.cosine_similarity(audio, hubert_target, dim=-1).unsqueeze(-1)
+            vision = vision + (1 - sim_v) * (clip_target - vision)
+            audio = audio + (1 - sim_a) * (hubert_target - audio)
+            guidance = (text + vision + audio) / 3
 
-            vision_feature_adjusted = vision_feature + (1 - similarity_clip.view(-1, 1)) * (self.clip_target - vision_feature)
-            audio_feature_adjusted = audio_feature + (1 - similarity_audio.view(-1, 1)) * (self.hubert_target - audio_feature)
-
-            fused_feature = (vision_feature_adjusted + audio_feature_adjusted + text_feature) / 3
-
-            x = self.denoise_net(fused_feature)
-            x = x - torch.randn_like(x) / t  
-
+            # Predict the noise from x_t, the guided features and the time step.
+            step = x.new_full((x.size(0), 1), t / self.timesteps)
+            eps = self.denoise_net(torch.cat((x, guidance, step), dim=-1))
+            x = (x - (1 - self.alpha) ** 0.5 * eps) / self.alpha ** 0.5
         return x
+
 
 class AE(torch.nn.Module):
     def __init__(self,dataset):
@@ -61,6 +58,7 @@ class AE(torch.nn.Module):
 
         self.latent_dim = 128
         self.steps = 100
+        self.diffusion_model = DiffusionModel(self.latent_dim, self.steps)
 
         
         self.mlp_text_emo = nn.Sequential(nn.Linear(768,128),nn.ReLU(),nn.Dropout(0.1))
@@ -105,12 +103,11 @@ class AE(torch.nn.Module):
 
         content_v, content_t = self.co_attention_tv(v=raw_v_fea, s=raw_t_fea_semantic, v_len=raw_v_fea.shape[1],s_len=raw_t_fea_semantic.shape[1])
 
-        
-        diffusion_model = DiffusionModel(self.latent_dim, timesteps=self.steps, clip_target=torch.mean(content_v,1), hubert_target=fusion_emo_fea)
-        diffusion_model = diffusion_model.to('cuda')
-        noisy_fused_fea = forward_diffusion(diff_fuse, self.steps)
-
-        fused_diff = diffusion_model.reverse_diffusion(noisy_fused_fea, text_pooled, vision_pooled, audio_pooled)
+        noisy_fused_fea = self.diffusion_model.forward_diffusion(diff_fuse)
+        fused_diff = self.diffusion_model.reverse_diffusion(
+            noisy_fused_fea, text_pooled, vision_pooled, audio_pooled,
+            clip_target=content_v.mean(dim=1), hubert_target=fusion_emo_fea,
+        )
 
         content_v=torch.mean(content_v,-2)
         content_t=torch.mean(content_t,-2)
@@ -386,8 +383,8 @@ class FinalFusion(torch.nn.Module):
         self.linear_etem_2 = nn.Linear(2, 16)
         
 
-        self.conv1d_left = nn.Conv1d(16, 32, kernel_size=3, padding=1)
-        self.conv1d_right = nn.Conv1d(16, 32, kernel_size=3, padding=1)
+        self.conv1d_left = nn.Conv1d(1, 2, kernel_size=3, padding=1)
+        self.conv1d_right = nn.Conv1d(1, 2, kernel_size=3, padding=1)
         
 
         self.ssm = SimpleSSM(64, 64)
@@ -410,16 +407,17 @@ class FinalFusion(torch.nn.Module):
         etem_linear_right = self.linear_etem_2(etem_output)          
         
 
-        efusion_conv_input = efusion_linear_right.t().unsqueeze(0)    
-        etem_conv_input = etem_linear_left.t().unsqueeze(0)           
+        
+        efusion_conv_input = efusion_linear_right.unsqueeze(1)    
+        etem_conv_input = etem_linear_left.unsqueeze(1)           
         
 
         conv_left = self.conv1d_left(efusion_conv_input)              
         conv_right = self.conv1d_right(etem_conv_input)              
         
 
-        conv_left_features = conv_left.squeeze(0).t()                 
-        conv_right_features = conv_right.squeeze(0).t()               
+        conv_left_features = conv_left.flatten(1)                 
+        conv_right_features = conv_right.flatten(1)               
         
 
         combined_features = torch.cat([conv_left_features, conv_right_features], dim=1) 
